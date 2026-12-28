@@ -321,6 +321,40 @@ def test_contact_no_tunneling_forward(show_viewer):
     assert_allclose(box.get_dofs_velocity(), 0.0, atol=5e-3)
 
 
+@pytest.mark.parametrize("backend", [gs.cpu, gs.gpu])
+@pytest.mark.precision("32")
+@pytest.mark.debug(False)
+def test_tiny_contact_gradients():
+    # One penetrating contact and one moved to the patch edge exercise both narrowphase backward passes.
+    scene = gs.Scene(sim_options=gs.options.SimOptions(requires_grad=True), show_viewer=False)
+    plane = scene.add_entity(gs.morphs.Plane())
+    capsule = scene.add_entity(
+        gs.morphs.Capsule(pos=(0.0, 0.0, 0.0998), euler=(0.0, 89.8, 0.0), height=0.4, radius=0.1)
+    )
+    scene.build()
+    collider = scene.rigid_solver.collider
+    collider.detection()
+    contacts = collider.get_contacts(as_tensor=True, to_torch=True, keep_batch_dim=True)
+    assert contacts["penetration"].numel() == 2
+    assert contacts["penetration"].min() == 0.0
+    assert contacts["penetration"].max() > 0.0
+    geoms = scene.rigid_solver.dyn_state.geoms
+
+    # Squaring this representable FP32 seed underflows. Each contact still contributes one unit of horizontal
+    # translation to the capsule and two units of normal rotation to the plane per unit seed.
+    seed = 2.0**-80
+    for field, target, entity, component, expected in (
+        ("position", geoms.pos, capsule, 0, 2.0),
+        ("normal", geoms.quat, plane, 2, -4.0),
+    ):
+        grads = {key: torch.zeros_like(contacts[key]) for key in ("position", "normal", "penetration")}
+        grads[field][..., 0] = seed
+        qd_zero_grad((geoms.pos, geoms.quat))
+        collider.backward(grads["position"], grads["normal"], grads["penetration"])
+        grad = qd_to_torch(target.grad)[entity.geoms[0].idx, 0, component]
+        assert_allclose(grad / seed, expected, atol=1e-5)
+
+
 @pytest.mark.required
 @pytest.mark.precision("64")
 @pytest.mark.debug(False)

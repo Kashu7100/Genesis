@@ -5626,8 +5626,8 @@ def kernel_manual_narrowphase_diff_bw(
                     collider_state.diff_contact_input.penetration_ref.grad[i_c, i_b] = gs.qd_float(0.0)
 
                     if (
-                        g_pos.norm_sqr() > gs.qd_float(0.0)
-                        or g_norm.norm_sqr() > gs.qd_float(0.0)
+                        (g_pos != gs.qd_float(0.0)).any()
+                        or (g_norm != gs.qd_float(0.0)).any()
                         or g_pen != gs.qd_float(0.0)
                     ):
                         i_ga = collider_state.diff_contact_input.geom_a_idx[i_c, i_b]
@@ -5742,8 +5742,8 @@ def kernel_manual_narrowphase_diff_bw(
                     collider_state.diff_contact_input.penetration_ref.grad[i_c, i_b] = gs.qd_float(0.0)
 
                     if (
-                        g_pos.norm_sqr() > gs.qd_float(0.0)
-                        or g_norm.norm_sqr() > gs.qd_float(0.0)
+                        (g_pos != gs.qd_float(0.0)).any()
+                        or (g_norm != gs.qd_float(0.0)).any()
                         or g_pen != gs.qd_float(0.0)
                         or g_pen_ref != gs.qd_float(0.0)
                     ):

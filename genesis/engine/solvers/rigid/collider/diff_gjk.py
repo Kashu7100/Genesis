@@ -1009,7 +1009,8 @@ def func_differentiable_contact_bw(
     normal = edge_12.cross(edge_13)
     normal_norm = normal.norm()
     normal_norm_inv = gs.qd_float(1.0) / normal_norm
-    face_normal = normal * normal_norm_inv
+    # Match the forward division. Rounding a reciprocal first can flip the boundary-weight branch.
+    face_normal = normal / normal_norm
 
     dist_1 = face_normal.dot(mink_1)
     proj_origin = face_normal * dist_1
