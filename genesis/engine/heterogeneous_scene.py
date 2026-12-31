@@ -1,10 +1,12 @@
 import dataclasses
 import functools
 from collections.abc import Callable, Iterable, Sequence
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import numpy as np
 import torch
+
+from pydantic import TypeAdapter
 
 import genesis as gs
 from genesis.constants import link_ref_frame
@@ -33,6 +35,7 @@ from genesis.options.renderers import RendererOptions
 from genesis.options.sensors import SensorOptions
 from genesis.options.surfaces import Surface
 from genesis.repr_base import RBC
+from genesis.typing import IArrayType
 from genesis.utils.misc import BuildableMixin, indices_to_mask, tensor_to_cpu
 from genesis.vis.camera import Camera
 
@@ -690,14 +693,13 @@ class HeterogeneousCamera(BuildableMixin, RBC):
 class HeterogeneousScene(BuildableMixin, RBC):
     """A batch of parallel environments whose entities may differ in structure from one environment to another.
 
-    An entity added with several morphs carries one of them per environment, the environments being split into
-    contiguous blocks of nearly equal size, as for a heterogeneous entity of a scene. The environments are partitioned
-    into groups by the combination of variants they carry, and each group is an ordinary scene holding one variant of
-    every entity, built with as many environments as the group holds. The variants may thus differ in anything a scene
-    accepts: the number of links and degrees of freedom, the joint types, a fixed or a free base, the equality
-    constraints. Each group scene is simulated at its own size, so an environment takes the memory and the time of the
-    variants it carries. Each group scene launches its own kernels at every step, so the time of a step also grows with
-    the number of groups, at most one plus the sum over the entities of their number of variants minus one.
+    Each environment carries one morph per entity. By default, the scene distributes environments over the Cartesian
+    product of the entities' variants. Two entities with two morphs each give four combinations. Each distinct
+    combination in use runs in its own ordinary scene, built at the size of its group. The variants may differ in
+    number of links and degrees of freedom, joint types, fixed or free base, and equality constraints.
+
+    Build and step costs grow with the number of groups, which can reach the number of environments. Use 'plan' to
+    inspect membership before building, or restrict 'combinations' to the variants that should run together.
 
     The options are those of 'gs.Scene', and each group scene receives a copy of them. Each group scene lays out and
     renders its own environments, so the interactive viewer shows a single group scene, chosen at build, and a camera
@@ -767,8 +769,8 @@ class HeterogeneousScene(BuildableMixin, RBC):
         Parameters
         ----------
         morph : gs.morphs.Morph | list[gs.morphs.Morph]
-            The morph of the entity, or one morph per variant. Each environment carries one variant, the environments
-            being split into contiguous blocks of nearly equal size, and the variants may differ in structure.
+            The morph of the entity, or one morph per variant. The variants may differ in structure. The scene assigns
+            one variant per environment according to 'combinations' at build.
         material : gs.materials.Material | None, optional
             The material of the entity. If None, use ``gs.materials.Rigid()``.
         surface : gs.surfaces.Surface | None, optional
@@ -791,6 +793,8 @@ class HeterogeneousScene(BuildableMixin, RBC):
             if morph is None:
                 gs.raise_exception("Entity construction requires a morph.")
             morphs = (morph,) if isinstance(morph, Morph) else tuple(morph)
+            if not morphs:
+                gs.raise_exception("Entity construction requires a morph.")
             # The spec takes the first variant alone, since every kind of entity takes the one morph of a group scene
             spec = get_entity_spec(morphs[0], material, surface, visualize_contact, name=name)
         elif any(value is not None for value in (morph, material, surface, visualize_contact, name)):
@@ -942,6 +946,83 @@ class HeterogeneousScene(BuildableMixin, RBC):
             )
         )
 
+    def plan(
+        self, n_envs: int, *, combinations: Literal["cartesian", "paired"] | Sequence[IArrayType] = "cartesian"
+    ) -> EnvironmentPartition:
+        """Preview the environment groups without building any scenes.
+
+        Parameters
+        ----------
+        n_envs : int
+            Number of parallel environments, at least one.
+        combinations : "cartesian", "paired" or sequence of sequences of int
+            "cartesian" distributes environments over every combination in entity order, the last entity varying
+            fastest. Each combination gets a contiguous block of nearly equal size. With fewer environments than
+            combinations, the scene samples the ordered product at evenly spaced interval midpoints.
+            With only one varying entity the scene follows the balanced blocks of 'gs.Scene'.
+
+            "paired" divides the environments into balanced blocks for each entity separately. Equally sized
+            variant lists then vary together. This can reduce the number of scenes at the cost of coverage.
+
+            To restrict the combinations, supply rows of zero-based variant indices in entity order, including zero
+            for each single-morph entity. The scene distributes environments over the rows in the supplied order.
+            Supply exactly one row per environment for an explicit assignment. Repeated rows share one scene.
+
+        Returns
+        -------
+        EnvironmentPartition
+            The selected combinations and the global and local environment indices of each group.
+        """
+        if not isinstance(n_envs, (int, np.integer)) or isinstance(n_envs, bool) or n_envs < 1:
+            gs.raise_exception(f"A heterogeneous scene needs a positive integer 'n_envs', got {n_envs!r}.")
+        if isinstance(n_envs, np.integer):
+            # Keep twice the batch size representable when the caller gave a narrow integer.
+            n_envs = int(n_envs)
+        counts = tuple(len(entity.morphs) for entity in self._entities)
+        if isinstance(combinations, str):
+            if combinations not in ("cartesian", "paired"):
+                gs.raise_exception(f"Expected 'cartesian', 'paired' or rows of variant indices, got {combinations!r}.")
+            envs_variants_idx = np.empty((n_envs, len(counts)), dtype=gs.np_int)
+            if combinations == "paired" or sum(count > 1 for count in counts) <= 1:
+                for i_entity, count in enumerate(counts):
+                    envs_variants_idx[:, i_entity] = _balanced_variant_mapping(count, n_envs)
+            else:
+                # Decode (i + 1/2) / n_envs one mixed-radix digit at a time. Even the product of the
+                # variant counts may exceed the integer range, while each remainder stays below 2 * n_envs.
+                remainder = 2 * np.arange(n_envs) + 1
+                for i_entity, count in enumerate(counts):
+                    envs_variants_idx[:, i_entity], remainder = np.divmod(remainder * count, 2 * n_envs)
+        else:
+            try:
+                # Validate before NumPy promotes a boolean in a row of integer indices to zero or one.
+                rows = np.asarray(TypeAdapter(tuple[IArrayType, ...]).validate_python(combinations))
+            except ValueError as exc:
+                gs.raise_exception_from("Each combination must give one integer variant index per entity.", exc)
+            if rows.ndim != 2 or rows.shape[0] == 0 or rows.shape[1] != len(counts):
+                gs.raise_exception(f"Expected nonempty rows of {len(counts)} variant indices, got shape {rows.shape}.")
+            invalid = (rows < 0) | (rows >= counts)
+            if invalid.any():
+                row, column = np.argwhere(invalid)[0]
+                gs.raise_exception(
+                    f"Combination {row} selects variant {rows[row, column]} for entity {column}, "
+                    f"expected an index in [0, {counts[column]})."
+                )
+            envs_variants_idx = rows[(2 * np.arange(n_envs) + 1) * len(rows) // (2 * n_envs)]
+
+        groups, inverse, sizes = np.unique(envs_variants_idx, axis=0, return_inverse=True, return_counts=True)
+        # NumPy 2.0.0 retains a singleton column when returning the inverse along an axis.
+        inverse = inverse.reshape(n_envs)
+        # A stable sort keeps local rows in global order and avoids scanning all environments once per group.
+        order = np.argsort(inverse, kind="stable")
+        local = np.empty(n_envs, dtype=gs.np_int)
+        local[order] = np.arange(n_envs) - np.repeat(sizes.cumsum() - sizes, sizes)
+        return EnvironmentPartition(
+            groups_variants_idx=tuple(map(tuple, groups.tolist())),
+            groups_envs_idx=torch.as_tensor(order, device=gs.device).split(sizes.tolist()),
+            envs_group_idx=torch.as_tensor(inverse, device=gs.device),
+            envs_local_idx=torch.as_tensor(local, device=gs.device),
+        )
+
     @gs.assert_unbuilt
     def build(
         self,
@@ -950,6 +1031,8 @@ class HeterogeneousScene(BuildableMixin, RBC):
         n_envs_per_row: int | None = None,
         center_envs_at_origin=True,
         viewer_env_idx: int = 0,
+        *,
+        combinations: Literal["cartesian", "paired"] | Sequence[IArrayType] = "cartesian",
     ):
         """Partition the environments into groups, then create and build the scene of each group.
 
@@ -970,28 +1053,18 @@ class HeterogeneousScene(BuildableMixin, RBC):
         viewer_env_idx : int
             The environment whose group scene the interactive viewer shows, if 'show_viewer' asks for it. The viewer
             shows the environments of that group scene alone. Defaults to the first environment.
+        combinations : "cartesian", "paired" or sequence of sequences of int
+            Which variants run together. Defaults to the Cartesian product. See 'plan' for assignment and costs.
         """
-        if n_envs < 1:
-            gs.raise_exception(f"A heterogeneous scene has at least one environment, got 'n_envs={n_envs}'.")
+        partition = self.plan(n_envs, combinations=combinations)
         if not 0 <= viewer_env_idx < n_envs:
             gs.raise_exception(f"'viewer_env_idx' names one of the {n_envs} environments, got {viewer_env_idx}.")
-
-        envs_variants_idx = np.empty((n_envs, len(self._entities)), dtype=gs.np_int)
-        for i_entity, entity in enumerate(self._entities):
-            envs_variants_idx[:, i_entity] = _balanced_variant_mapping(len(entity.morphs), n_envs)
-        groups_variants_idx, envs_group_idx = np.unique(envs_variants_idx, axis=0, return_inverse=True)
-        i_viewer_group = envs_group_idx[viewer_env_idx]
-
-        envs_local_idx = np.empty((n_envs,), dtype=gs.np_int)
-        groups_envs_idx, scenes, groups_entities, groups_sensors, groups_cameras = [], [], [], [], []
+        i_viewer_group = partition.envs_group_idx[viewer_env_idx].item()
+        scenes, groups_entities, groups_sensors, groups_cameras = [], [], [], []
         # A failed build destroys every group scene created so far, so that none outlives the unbuilt scene
         is_done = False
         try:
-            for i_group, variants_idx in enumerate(groups_variants_idx):
-                envs_idx = np.flatnonzero(envs_group_idx == i_group)
-                envs_local_idx[envs_idx] = np.arange(len(envs_idx))
-                groups_envs_idx.append(torch.as_tensor(envs_idx, device=gs.device))
-
+            for i_group, variants_idx in enumerate(partition.groups_variants_idx):
                 show_viewer = self._show_viewer if i_group == i_viewer_group else False
                 scene = Scene(options=self._options.model_copy(deep=True), show_viewer=show_viewer)
                 scenes.append(scene)
@@ -1011,7 +1084,7 @@ class HeterogeneousScene(BuildableMixin, RBC):
                     except gs.GenesisException as e:
                         gs.raise_exception_from(
                             f"The options of sensor {i_sensor} are invalid for the variants "
-                            f"{tuple(variants_idx.tolist())} of the entities, in the order they were added. Give one "
+                            f"{variants_idx} of the entities, in the order they were added. Give one "
                             "options object per variant of the entity it is attached to (see "
                             "'HeterogeneousScene.add_sensor').",
                             e,
@@ -1021,18 +1094,12 @@ class HeterogeneousScene(BuildableMixin, RBC):
                 for add_light in self._lights:
                     add_light(scene)
                 scene.build(
-                    n_envs=len(envs_idx),
+                    n_envs=len(partition.groups_envs_idx[i_group]),
                     env_spacing=env_spacing,
                     n_envs_per_row=n_envs_per_row,
                     center_envs_at_origin=center_envs_at_origin,
                 )
 
-            partition = EnvironmentPartition(
-                groups_variants_idx=tuple(map(tuple, groups_variants_idx.tolist())),
-                groups_envs_idx=tuple(groups_envs_idx),
-                envs_group_idx=torch.as_tensor(envs_group_idx, device=gs.device),
-                envs_local_idx=torch.as_tensor(envs_local_idx, device=gs.device),
-            )
             # The sensors build first, since their build alone may raise, which would leave the entities built before it
             for sensor, sensors in zip(self._sensors, zip(*groups_sensors)):
                 sensor.build(sensors, partition)

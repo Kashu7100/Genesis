@@ -540,6 +540,116 @@ def test_articulated_structure_mismatch(fixed_base_dual_arm, fixed_base_dual_arm
 
 
 @pytest.mark.required
+def test_cartesian_variant_combinations():
+    scene = gs.HeterogeneousScene(
+        show_viewer=False,
+    )
+    scene.add_entity(
+        morph=gs.morphs.Plane(),
+    )
+    left = scene.add_entity(
+        morph=[
+            gs.morphs.Box(
+                pos=(x, 0.0, 1.0),
+                size=(0.2, 0.2, 0.2),
+            )
+            for x in (-2.0, -1.0)
+        ],
+    )
+    right = scene.add_entity(
+        morph=[
+            gs.morphs.Sphere(
+                pos=(x, 0.0, 1.0),
+                radius=0.1,
+            )
+            for x in (1.0, 2.0)
+        ],
+    )
+    scene.build(n_envs=8)
+    assert_equal(left.get_pos()[:, 0], [-2, -2, -2, -2, -1, -1, -1, -1])
+    assert_equal(right.get_pos()[:, 0], [1, 1, 2, 2, 1, 1, 2, 2])
+
+
+@pytest.mark.required
+def test_variant_plan():
+    scene = gs.HeterogeneousScene()
+    with pytest.raises(gs.GenesisException, match="requires a morph"):
+        scene.add_entity(
+            morph=[],
+        )
+    variants = [
+        gs.morphs.Sphere(
+            radius=radius,
+        )
+        for radius in (0.1, 0.2, 0.3)
+    ]
+    scene.add_entity(
+        morph=variants[:2],
+    )
+    single = scene.plan(n_envs=3)
+    assert_equal(single.envs_group_idx, [0, 0, 1])
+    assert_equal(scene.plan(n_envs=1).groups_variants_idx, [(0,)])
+    scene.add_entity(
+        morph=variants,
+    )
+    plan = scene.plan(n_envs=8)
+    assert_equal(plan.groups_variants_idx, [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)])
+    assert_equal(plan.envs_group_idx, [0, 1, 1, 2, 3, 4, 4, 5])
+    assert_equal(plan.envs_local_idx, [0, 0, 1, 0, 0, 0, 1, 0])
+    assert_equal(scene.plan(n_envs=4).groups_variants_idx, [(0, 0), (0, 2), (1, 0), (1, 2)])
+    restricted = scene.plan(n_envs=4, combinations=np.array([(1, 2), (0, 1)]))
+    assert_equal(restricted.groups_variants_idx, [(0, 1), (1, 2)])
+    assert_equal(restricted.envs_group_idx, [1, 1, 0, 0])
+    assert not scene.is_built
+
+    with pytest.raises(gs.GenesisException, match="n_envs"):
+        scene.plan(n_envs=0)
+    with pytest.raises(gs.GenesisException, match="cartesian"):
+        scene.plan(n_envs=4, combinations="unrecognized")
+    for invalid in ([], [(0,)], [(0, 0), (1,)], [(0, True)], [(0, 1.5)], [(0, -1)], [(2, 0)], [(1, 3)]):
+        with pytest.raises(gs.GenesisException, match="(?i)variant"):
+            scene.plan(n_envs=4, combinations=invalid)
+
+
+@pytest.mark.required
+def test_cartesian_product_larger_than_the_integer_range():
+    scene = gs.HeterogeneousScene()
+    variants = [
+        gs.morphs.Sphere(),
+        gs.morphs.Box(
+            size=(1.0, 1.0, 1.0),
+        ),
+    ]
+    for _ in range(65):
+        scene.add_entity(
+            morph=variants,
+        )
+    plan = scene.plan(n_envs=2)
+    assert_equal(plan.groups_variants_idx, [[0, 1] + [0] * 63, [1, 1] + [0] * 63])
+
+
+@pytest.mark.required
+def test_explicit_variant_assignment():
+    scene = gs.HeterogeneousScene(
+        show_viewer=False,
+    )
+    entity = scene.add_entity(
+        morph=[
+            gs.morphs.Sphere(
+                pos=(x, 0.0, 0.0),
+            )
+            for x in (1.0, 2.0)
+        ],
+    )
+    scene.build(n_envs=4, combinations=[(1,), (0,), (1,), (0,)])
+    assert_equal(entity.get_pos()[:, 0], [2, 1, 2, 1])
+    entity.set_pos([[3, 0, 0], [4, 0, 0]], envs_idx=[3, 0])
+    assert_equal(entity.get_pos(envs_idx=[1, 0, 3, 2])[:, 0], [1, 4, 3, 2])
+    scene.reset(envs_idx=[0])
+    assert_equal(entity.get_pos()[:, 0], [2, 1, 2, 3])
+
+
+@pytest.mark.required
 def test_variants_of_different_structure(mimic_hinges, show_viewer, tol):
     DT = 0.01
     G = 9.81
@@ -601,7 +711,7 @@ def test_variants_of_different_structure(mimic_hinges, show_viewer, tol):
     )
     with pytest.raises(gs.GenesisException, match="not built"):
         _ = robot.n_dofs
-    scene.build(n_envs=4)
+    scene.build(n_envs=4, combinations="paired")
 
     # The robot is the box in the first block of environments, and the object one variant per block [0, 0, 1, 2]
     assert_equal(robot.active_dofs_mask, [[True] * 6] * 2 + [[True] * 2 + [False] * 4] * 2)
